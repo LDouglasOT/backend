@@ -7,8 +7,10 @@ import { openDb } from './db.js';
 import { candleStore } from './candles.js';
 import { Engine } from './engine.js';
 import { startFeeds } from './feeds.js';
+import { settingsStore } from './settings.js';
 
 const db = openDb(config.dbFile);
+const settings = settingsStore(db);
 const candles = candleStore(db);
 const engine = new Engine(db, candles);
 
@@ -17,10 +19,17 @@ if (!engine.accounts().length) {
   engine.createAccount({ name: 'Practice account', number: '10000002', balance: 5000, bot: false });
 }
 
-// ---------- HTTP (account setup) ----------
+// ---------- HTTP (used by the admin panel in ../client) ----------
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '1mb' })); // room for an account image
 app.get('/health', (_req, res) => res.json({ ok: true, quotes: engine.quoteList() }));
+// Public like the rest of the account data the app shows. Changes come with a new ?v=.
+app.get('/account-images/:id', (req, res) => {
+  const image = engine.image(Number(req.params.id));
+  if (!image) return res.status(404).end();
+  res.set({ 'Cache-Control': 'max-age=86400', 'X-Content-Type-Options': 'nosniff' });
+  res.type(image.type).send(Buffer.from(image.data));
+});
 
 const admin = (req, res, next) => {
   const given = Buffer.from(req.get('x-admin-key') ?? '');
@@ -40,8 +49,31 @@ const handle = (fn) => (req, res) => {
 app.get('/admin/accounts', admin, handle(() => engine.accounts()));
 app.post('/admin/accounts', admin, handle((req) => engine.createAccount(req.body ?? {})));
 app.post('/admin/accounts/:id/bot', admin, handle((req) => {
-  engine.setBot(Number(req.params.id), !!req.body?.on);
+  if (typeof req.body?.on !== 'boolean') throw new Error('on must be true or false');
+  return engine.setBot(Number(req.params.id), req.body.on);
+}));
+app.patch('/admin/accounts/:id', admin, handle((req) => {
+  engine.updateAccount(Number(req.params.id), req.body ?? {});
   return { ok: true };
+}));
+app.post('/admin/accounts/:id/balance', admin, handle((req) => {
+  engine.setBalance(Number(req.params.id), req.body?.balance);
+  return { ok: true };
+}));
+app.post('/admin/accounts/:id/reset', admin, handle((req) => {
+  engine.resetAccount(Number(req.params.id), req.body?.balance);
+  return { ok: true };
+}));
+app.post('/admin/accounts/:id/close', admin, handle((req) => ({ closed: engine.closeMany(Number(req.params.id), false) })));
+app.get('/admin/overview', admin, handle(() => ({ accounts: engine.overview(), quotes: engine.quoteList() })));
+app.get('/admin/settings', admin, handle(() => settings.list()));
+app.patch('/admin/settings', admin, handle((req) => {
+  settings.update(req.body);
+  return settings.list();
+}));
+app.delete('/admin/settings', admin, handle(() => {
+  settings.reset();
+  return settings.list();
 }));
 
 // ---------- Socket.IO ----------
